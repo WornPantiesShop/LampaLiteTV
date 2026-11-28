@@ -8,11 +8,15 @@ import android.content.Intent;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 import android.view.KeyEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.WindowManager;
 import android.webkit.WebChromeClient;
+import android.webkit.JavascriptInterface;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
@@ -37,6 +41,8 @@ import java.nio.charset.StandardCharsets;
 public final class MainActivity extends Activity {
     private static final String TAG = "LampaLiteTV";
     private static final String START_URL = "http://lampa.mx";
+    private static final String HOME_BACK_SCRIPT =
+            "window.__lampaLiteHomeNavigation ? window.__lampaLiteHomeNavigation.handleBack() : null";
     private String pageEnhancementsScript;
     private boolean pageEnhancementsApplied;
     private final CancelableRequestQueue rezkaRequests = new CancelableRequestQueue();
@@ -64,7 +70,8 @@ public final class MainActivity extends Activity {
         StringBuilder enhancements = new StringBuilder();
         for (String asset : new String[] {"logo-compositor.js", "default-extensions.js",
                 "catalog-customization.js", "rezka-transport.js", "player-selection.js",
-                "torrent-preflight.js", "menu-submenus.js", "search-keyboard.js", "page-icons.js", "row-layout.js", "idle-panels.js"}) {
+                "torrent-preflight.js", "menu-submenus.js", "search-keyboard.js", "exit-handler.js",
+                "home-navigation.js", "page-icons.js", "row-layout.js", "idle-panels.js"}) {
             String script = readPageScript(asset);
             if (script != null) {
                 // Isolate optional enhancements so one failure cannot skip the others.
@@ -82,6 +89,7 @@ public final class MainActivity extends Activity {
             WebView.setWebContentsDebuggingEnabled(true);
         pageEnhancementsApplied = false;
         webView = new WebView(this);
+        webView.addJavascriptInterface(new ExitBridge(), "LampaLiteNative");
         webView.setBackgroundColor(Color.BLACK);
         webView.setFocusable(true);
         webView.setFocusableInTouchMode(true);
@@ -183,7 +191,7 @@ public final class MainActivity extends Activity {
                     .setTitle("WebView остановился")
                     .setMessage("Можно перезапустить страницу Lampa без переустановки приложения.")
                     .setPositiveButton("Перезапустить", (dialog, which) -> createWebView(null))
-                    .setNegativeButton("Закрыть", (dialog, which) -> finish())
+                    .setNegativeButton("Закрыть", (dialog, which) -> closeTask())
                     .setCancelable(false)
                     .show();
                 return true;
@@ -496,54 +504,126 @@ public final class MainActivity extends Activity {
         setFullscreen();
     }
 
+    private final Handler backHandler = new Handler(Looper.getMainLooper());
+    private boolean backKeyPressed;
     private boolean backLongPressHandled;
+    private AlertDialog exitDialog;
+    private AlertDialog videoExitDialog;
+    private final Runnable backLongPress = this::handleBackLongPress;
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
-        // Handle BACK once at the Activity level so WebView never receives it twice.
-        if (event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
-            if (event.getAction() == KeyEvent.ACTION_DOWN) {
-                if (event.getRepeatCount() > 0 || event.isLongPress()) {
-                    if (!backLongPressHandled) {
-                        backLongPressHandled = true;
-                        showExitConfirmation();
-                    }
-                }
+        if (event.getKeyCode() != KeyEvent.KEYCODE_BACK) return super.dispatchKeyEvent(event);
+
+        if ((exitDialog != null && exitDialog.isShowing())
+                || (videoExitDialog != null && videoExitDialog.isShowing())) {
+            if (backKeyPressed && backLongPressHandled) {
+                if (event.getAction() == KeyEvent.ACTION_UP) resetBackKeyState();
                 return true;
             }
-            if (event.getAction() == KeyEvent.ACTION_UP) {
-                if (!event.isCanceled() && !backLongPressHandled) onBackPressed();
+            backHandler.removeCallbacks(backLongPress);
+            if (event.getAction() == KeyEvent.ACTION_UP) resetBackKeyState();
+            return super.dispatchKeyEvent(event);
+        }
+
+        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+            if (!backKeyPressed) {
+                backKeyPressed = true;
                 backLongPressHandled = false;
-                return true;
+                backHandler.postDelayed(backLongPress, ViewConfiguration.getLongPressTimeout());
+            } else if (event.getRepeatCount() > 0 || event.isLongPress()) {
+                handleBackLongPress();
             }
             return true;
         }
-        return super.dispatchKeyEvent(event);
+
+        if (event.getAction() == KeyEvent.ACTION_UP) {
+            boolean shouldNavigateBack = backKeyPressed && !event.isCanceled() && !backLongPressHandled;
+            resetBackKeyState();
+            if (shouldNavigateBack) onBackPressed();
+            return true;
+        }
+
+        return true;
+    }
+
+    private void handleBackLongPress() {
+        if (!backKeyPressed || backLongPressHandled) return;
+        backHandler.removeCallbacks(backLongPress);
+        backLongPressHandled = true;
+        showExitConfirmation();
+    }
+
+    private void resetBackKeyState() {
+        backHandler.removeCallbacks(backLongPress);
+        backKeyPressed = false;
+        backLongPressHandled = false;
     }
 
     private void showExitConfirmation() {
-        if (isFinishing() || isDestroyed()) return;
-        new AlertDialog.Builder(this)
+        if (isFinishing() || isDestroyed() || (exitDialog != null && exitDialog.isShowing())) return;
+        exitDialog = new AlertDialog.Builder(this)
                 .setTitle("Выход из приложения")
                 .setMessage("Вы действительно хотите выйти из Lampa Lite TV?")
-                .setPositiveButton("Да", (dialog, which) -> finish())
+                .setPositiveButton("Да", (dialog, which) -> closeTask())
                 .setNegativeButton("Нет", (dialog, which) -> dialog.dismiss())
-                .setOnCancelListener(dialog -> backLongPressHandled = false)
-                .show();
+                .create();
+        exitDialog.setOnDismissListener(dialog -> {
+            exitDialog = null;
+            backLongPressHandled = false;
+        });
+        exitDialog.setOnShowListener(dialog ->
+                exitDialog.getButton(AlertDialog.BUTTON_POSITIVE).requestFocus());
+        exitDialog.show();
+    }
+
+    private void closeTask() {
+        backHandler.removeCallbacks(backLongPress);
+        finishAndRemoveTask();
+    }
+
+    private void showVideoExitConfirmation() {
+        if (videoView == null || isFinishing() || isDestroyed()
+                || (videoExitDialog != null && videoExitDialog.isShowing())) return;
+        videoExitDialog = new AlertDialog.Builder(this)
+                .setTitle("Выйти из просмотра?")
+                .setMessage("Видео будет закрыто, вы вернётесь к месту запуска.")
+                .setPositiveButton("Да", (dialog, which) -> exitVideo())
+                .setNegativeButton("Нет", (dialog, which) -> dialog.dismiss())
+                .create();
+        videoExitDialog.setOnDismissListener(dialog -> videoExitDialog = null);
+        videoExitDialog.setOnShowListener(dialog ->
+                videoExitDialog.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus());
+        videoExitDialog.show();
+    }
+
+    private final class ExitBridge {
+        @JavascriptInterface
+        public void exitApp() {
+            runOnUiThread(() -> {
+                if (webView != null && !isFinishing() && !isDestroyed()
+                        && "lampa.mx".equals(Uri.parse(webView.getUrl() == null ? "" : webView.getUrl()).getHost())) {
+                    closeTask();
+                }
+            });
+        }
     }
 
     @Override public void onBackPressed() {
-        if (videoView != null) exitVideo();
+        if (videoView != null) showVideoExitConfirmation();
         else if (webView != null) {
-            // Let active app overlays handle BACK before navigating WebView history.
-            webView.evaluateJavascript("Boolean(window.__lampaLitePreflight?.cancel() || window.__lampaLiteMenu?.back() || window.__lampaLiteSearchKeyboard?.back())", handled -> {
-                if (!"true".equals(handled)) navigateBack();
+            webView.evaluateJavascript(HOME_BACK_SCRIPT, handled -> {
+                if ("true".equals(handled)) {
+                    if (webView != null) webView.evaluateJavascript("window.Lampa?.Controller?.back?.()", null);
+                } else if (!"false".equals(handled)) navigateHome();
             });
         } else super.onBackPressed();
     }
 
-    private void navigateBack() {
-        // At the root page a short BACK press must never close the application.
-        if (webView != null && webView.canGoBack()) webView.goBack();
+    private void navigateHome() {
+        if (webView == null || isFinishing()) return;
+        webView.evaluateJavascript("window.__lampaLiteHomeNavigation?.go() === true", handled -> {
+            if (!"true".equals(handled) && webView != null && !isFinishing()) webView.loadUrl(START_URL);
+        });
     }
 
     @Override protected void onPause() {
@@ -572,6 +652,15 @@ public final class MainActivity extends Activity {
         super.onSaveInstanceState(out);
     }
     @Override protected void onDestroy() {
+        backHandler.removeCallbacks(backLongPress);
+        if (exitDialog != null) {
+            exitDialog.dismiss();
+            exitDialog = null;
+        }
+        if (videoExitDialog != null) {
+            videoExitDialog.dismiss();
+            videoExitDialog = null;
+        }
         rezkaRequests.close();
         if (videoView != null) exitVideo();
         if (webView != null) {
